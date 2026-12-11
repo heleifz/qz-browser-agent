@@ -134,6 +134,7 @@ export function createSessionsFeature(options: SessionsOptions) {
   let sessionsListRenderInFlight = false;
   let sessionsListRenderPending = false;
   let sessionsListRenderPendingFreshState = false;
+  let sessionsListRenderPendingImmediate = false;
   let sessionsListLastRenderAt = 0;
   let sessionsListLastHtml = "";
   let sessionsListRefreshDueAt = 0;
@@ -231,6 +232,7 @@ async function renderSessionsListNow({ requestFreshState = false } = {}) {
   if (sessionsListRenderInFlight) {
     sessionsListRenderPending = true;
     sessionsListRenderPendingFreshState ||= Boolean(requestFreshState);
+    sessionsListRenderPendingImmediate = true;
     return;
   }
   sessionsListRenderInFlight = true;
@@ -241,9 +243,12 @@ async function renderSessionsListNow({ requestFreshState = false } = {}) {
     sessionsListRenderInFlight = false;
     if (sessionsListRenderPending) {
       const pendingFreshState = sessionsListRenderPendingFreshState;
+      const pendingImmediate = sessionsListRenderPendingImmediate;
       sessionsListRenderPending = false;
       sessionsListRenderPendingFreshState = false;
+      sessionsListRenderPendingImmediate = false;
       if (pendingFreshState) renderSessionsListNow({ requestFreshState: true });
+      else if (pendingImmediate) renderSessionsListNow();
       else scheduleSessionsListRefresh();
     }
   }
@@ -580,7 +585,10 @@ function requestSessionStatesForList(list: Session[], { force = false } = {}) {
     const id = normalizeSessionId(session?.id);
     if (!id) continue;
     const lastAt = sessionStateRequestedAt.get(id) || 0;
-    if (!force && now - lastAt < SESSION_STATE_REQUEST_INTERVAL_MS) continue;
+    if (!force) {
+      if (lastAt > 0 && !isSessionRuntimeRunning(getSessionRuntime(id))) continue;
+      if (now - lastAt < SESSION_STATE_REQUEST_INTERVAL_MS) continue;
+    }
     sessionStateRequestedAt.set(id, now);
     send({ type: "get_state", sessionId: id });
   }
@@ -1474,6 +1482,7 @@ function getSessionStatusClass(status: string) {
     sessionsListRenderInFlight = false;
     sessionsListRenderPending = false;
     sessionsListRenderPendingFreshState = false;
+    sessionsListRenderPendingImmediate = false;
     sessionsListLastRenderAt = 0;
     sessionsListLastHtml = "";
     sessionsListRefreshDueAt = 0;

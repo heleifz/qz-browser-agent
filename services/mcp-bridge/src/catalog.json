@@ -266,7 +266,7 @@
   },
   {
     "name": "qingzhou_stop_session",
-    "description": "结束任务或直驱会话。直驱会话结束后不可再执行工具，也无需再调用 close_tab；默认自动关闭该会话创建的标签页，并保留用户原有或已交回给用户的标签页。keepTabRefs 指定要交还用户的会话标签，keepTabs:true 保留全部标签页。End a task or direct-drive session, closing its created tabs by default while preserving user tabs. Pass keepTabRefs to return selected session tabs to the user, or keepTabs:true to retain all tabs.",
+    "description": "结束任务或直驱会话。直驱会话结束后不可再执行工具，也无需再调用 close_tab；默认自动关闭该会话创建的标签页，并保留用户原有标签页。keepTabRefs 指定要交还用户的会话标签，keepTabs:true 保留全部标签页。End a task or direct-drive session, closing its created tabs by default while preserving user tabs. Pass keepTabRefs to return selected session tabs to the user, or keepTabs:true to retain all tabs.",
     "inputSchema": {
       "properties": {
         "sessionId": {"title": "Sessionid", "type": "string"},

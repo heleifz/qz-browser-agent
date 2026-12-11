@@ -234,48 +234,74 @@ export function createSessionRepository({
     transcriptPending.delete(id);
   }
 
-  function deleteSession(sessionId: string, { strict = false } = {}) {
+  function deleteSession(sessionId: string, { strict = false, deferImageSweep = false } = {}) {
     const id = requireSessionId(sessionId);
     beginDeletion(id);
-    return metadataQueue.run(async () => {
-      // A create queued before this delete may have cleared the eager tombstone.
-      beginDeletion(id);
+    const cleanup = (label: string, operation: () => Promise<unknown>) => (
+      strict
+        ? operation()
+        : operation().catch(error => console.warn(`[轻舟] deleted Session ${label} cleanup failed`, error))
+    );
+    const removeMetadata = async () => {
       const sessions = await listMetadata();
       const existed = Boolean(sessions[id]);
-      const removeMetadata = async () => {
-        const parentId = normalizeParentSessionId(sessions[id]?.parentSessionId);
-        delete sessions[id];
-        for (const session of Object.values(sessions)) {
-          if (normalizeParentSessionId(session.parentSessionId) === id) session.parentSessionId = parentId;
-        }
-        await storageArea.set({ [SESSIONS_KEY]: sessions });
-      };
-      const cleanup = async (label: string, operation: () => Promise<unknown>) => {
-        if (strict) await operation();
-        else await operation().catch(error => console.warn(`[轻舟] deleted Session ${label} cleanup failed`, error));
-      };
-      // Retention keeps its pending metadata until every store has been cleaned, so failure is retryable.
-      if (!strict) await removeMetadata();
-      await cleanup("record", () => recordQueues.run(id, () => storageArea.remove([
+      const parentId = normalizeParentSessionId(sessions[id]?.parentSessionId);
+      delete sessions[id];
+      for (const session of Object.values(sessions)) {
+        if (normalizeParentSessionId(session.parentSessionId) === id) session.parentSessionId = parentId;
+      }
+      await storageArea.set({ [SESSIONS_KEY]: sessions });
+      return existed;
+    };
+    const startStoreCleanup = () => [
+      cleanup("record", () => recordQueues.run(id, () => storageArea.remove([
         recordKey(id), transcriptCheckpointKey(id), `_session_import_dedup_${id}`,
-      ])));
-      await cleanup("conversation", () => conversationQueues.run(id, () => storageArea.remove(activeConversationKey(id))));
-      await cleanup("runtime", () => deleteRuntime(id));
-      if (strict) {
+      ]))),
+      cleanup("conversation", () => conversationQueues.run(id, () => storageArea.remove(activeConversationKey(id)))),
+      cleanup("runtime", () => deleteRuntime(id)),
+    ];
+
+    if (!strict) {
+      return metadataQueue.run(async () => {
+        // A create queued before this delete may have cleared the eager tombstone.
+        beginDeletion(id);
+        const existed = await removeMetadata();
+        // Enqueue per-session removals before releasing metadataQueue so a later
+        // recreation of the same ID is strictly ordered behind these deletions.
+        const removals = startStoreCleanup();
+        return { existed, removals };
+      }).then(async ({ existed, removals }) => {
+        await Promise.all(removals);
+        imagePersistence.forgetSession(id);
+        if (deferImageSweep) imagePersistence.scheduleSweep();
+        else await cleanup("image", () => imagePersistence.sweep(""));
+        return { sessionId: id, deleted: true, existed };
+      }).catch(error => {
+        deletedSessionIds.delete(id);
+        throw error;
+      });
+    }
+
+    // Retention keeps its pending metadata until every store has been cleaned, so failure is retryable,
+    // without holding metadataQueue across per-session removals and image sweeping.
+    return metadataQueue.run(async () => {
+      beginDeletion(id);
+      const sessions = await listMetadata();
+      return Boolean(sessions[id]);
+    }).then(async (existed) => {
+      const removeLegacy = async () => {
         const values = await storageArea.get(LEGACY_SESSION_RUNTIME_KEY);
         const legacy = { ...record(values[LEGACY_SESSION_RUNTIME_KEY]) };
         if (Object.hasOwn(legacy, id)) {
           delete legacy[id];
           await storageArea.set({ [LEGACY_SESSION_RUNTIME_KEY]: legacy });
         }
-      }
+      };
+      await Promise.all([...startStoreCleanup(), removeLegacy()]);
       imagePersistence.forgetSession(id);
-      await cleanup("image", () => imagePersistence.sweep(strict ? id : ""));
-      if (strict) await removeMetadata();
+      await imagePersistence.sweep(id);
+      await metadataQueue.run(removeMetadata);
       return { sessionId: id, deleted: true, existed };
-    }).catch(error => {
-      if (!strict) deletedSessionIds.delete(id);
-      throw error;
     });
   }
 

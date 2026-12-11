@@ -178,7 +178,7 @@ export function createSessionCommands(deps: SessionCommandsDependencies) {
   }) } = sessionTabs;
 
   const createStoredSession = (input: Parameters<Repository["createMetadata"]>[0]) => sessionRepository.createMetadata(input);
-  const deleteStoredSession = (sessionId: string) => sessionRepository.deleteSession(sessionId);
+  const deleteStoredSession = (sessionId: string) => sessionRepository.deleteSession(sessionId, { deferImageSweep: true });
   const composerDraftMutations = createKeyedSerialQueue();
   const automationRuntime = {
     syncSessionOutcome: (id: string) => getAutomationRuntime().syncSessionOutcome(id),
@@ -567,7 +567,7 @@ async function importSessionExchangeRuntime(value: unknown, { sourceWindowId = n
     loadedPluginSkillNames: payload.dependencies.skills,
     exchangeDependencies: payload.dependencies,
   });
-  await runtimeState.persist();
+  await runtimeState.persist(session.id);
 
   let ownedTabsRestore = null;
   if (payload.runtime.ownedTabs.length) {
@@ -1941,13 +1941,17 @@ async function deleteSessionRuntime(sessionId: string, meta: Fields = {}, signal
       try {
         if (canDelete) {
           if (!removeSessionResources) throw new Error("Session resource cleanup is unavailable");
-          await removeSessionResources(id);
-          await removeSessionObservations(id);
+          await Promise.all([
+            removeSessionResources(id),
+            removeSessionObservations(id),
+          ]);
           stored = await sessionRepository.deleteSession(id, { strict: true });
         } else {
           stored = await deleteStoredSession(id);
-          await removeChatSessionDocuments(id).catch(error => console.warn("[轻舟] deleted Session document cleanup failed", error));
-          await removeSessionObservations(id).catch(error => console.warn("[轻舟] deleted Session observation cleanup failed", error));
+          await Promise.all([
+            removeChatSessionDocuments(id).catch(error => console.warn("[轻舟] deleted Session document cleanup failed", error)),
+            removeSessionObservations(id).catch(error => console.warn("[轻舟] deleted Session observation cleanup failed", error)),
+          ]);
         }
       } finally {
         releaseDocumentParsing?.();
@@ -1958,13 +1962,13 @@ async function deleteSessionRuntime(sessionId: string, meta: Fields = {}, signal
   const stopped = Boolean(snapshot.hadTask || object(snapshot.liveState).isStreaming);
   const hadRuntime = Boolean(snapshot.hadAgent || snapshot.hadTask);
 
-  if (!canDelete) await sessionTabs.closeOwnedTabsAfterTerminal(id, "delete_session").catch((err) => {
+  if (!canDelete) void sessionTabs.closeOwnedTabsAfterTerminal(id, "delete_session").catch((err) => {
     console.debug("[轻舟] close deleted session owned tabs failed:", errorMessage(err));
   });
   sessionArtifacts.clearListSummaryPatch(id);
   sessionArtifacts.clearSummaryRefresh(id);
   sessionTranscript.remove(id);
-  runtimeState.remove(id);
+  runtimeState.remove(id, { persist: false });
   forgetExternalDriveSession(id);
   const result = {
     ...object(stored),
@@ -2002,14 +2006,16 @@ async function stopSessionWithChildren(sessionId: string, meta: Fields = {}, sig
     signal?.throwIfAborted();
     const session = (await getSessions())[id];
     signal?.throwIfAborted();
-    if (session?.source !== "external-drive") throw Object.assign(new Error("Selected tabs can only be kept when ending a direct-drive session."),
-      toolError("INVALID_ARGUMENTS", "Selected tabs can only be kept when ending a direct-drive session.", {
-        hint: "Use qz session list to choose the direct-drive session that owns these tabs.",
+    const allowKeepRefs = session?.source === "external-drive" || (meta.source === "mcp_bridge" && Boolean(session));
+    if (!allowKeepRefs) throw Object.assign(new Error("Selected tabs can only be kept when ending an existing session."),
+      toolError("INVALID_ARGUMENTS", "Selected tabs can only be kept when ending an existing session.", {
+        hint: "Use qz session list to choose the session that owns these tabs.",
       }));
     const runtime = sessionSupervisor.getRuntime(id) || {};
     // A completed stop owns the retention decision, even after aliases were released.
-    if (runtime.status === "aborted") keepTabIds = normalizeSessionTabIds(runtime.driveKeepTabIds);
-    else {
+    if (session?.source === "external-drive" && runtime.status === "aborted") {
+      keepTabIds = normalizeSessionTabIds(runtime.driveKeepTabIds);
+    } else {
       if (!Array.isArray(meta.keepTabRefs)) throw sessionError("INVALID_ARGUMENTS", "keepTabRefs must be an array of tabRef values.");
       const owned = getOwnedTabIds(runtime);
       const aliases = normalizeTabAliases(runtime.tabAliases, owned);
@@ -2040,18 +2046,22 @@ async function stopSessionWithChildren(sessionId: string, meta: Fields = {}, sig
 
   const result = await stopSingleSessionRuntime(id, meta, signal, { driveRunId, stoppedTabs, keepTabIds });
   const cascade = meta.cascade !== false;
+  const closeOpenedTabs = meta.source === "mcp_bridge";
   const childResults = [];
   if (cascade) {
     const sessions = await getSessions();
     const childIds = collectDescendantSessionIds(id, sessions)
-      .filter((childId) => isSessionRuntimeActiveForStop(childId));
+      .filter((childId) => isSessionRuntimeActiveForStop(childId)
+        || (closeOpenedTabs && meta.keepTabs !== true && hasCreatedSessionTabs(childId)));
     for (const childId of childIds) {
-      childResults.push(await stopSingleSessionRuntime(childId, {
+      const childMeta: Fields = {
         ...meta,
         cascade: false,
         parentStopped: true,
         parentSessionId: id,
-      }));
+      };
+      delete childMeta.keepTabRefs;
+      childResults.push(await stopSingleSessionRuntime(childId, childMeta));
     }
   }
 
@@ -2175,6 +2185,7 @@ async function stopSingleSessionRuntime(sessionId: string, meta: Fields = {}, si
     queueFollowUpResume("stop");
   }
 
+  const closeOpenedTabs = meta.source === "mcp_bridge";
   const closeStoppedTabs = async () => {
     await (async () => {
       for (const runId of driveRunIds) {
@@ -2188,14 +2199,16 @@ async function stopSingleSessionRuntime(sessionId: string, meta: Fields = {}, si
       }
       const sessions = await getSessions();
       const external = sessions[id]?.source === "external-drive";
-      if (!external && !hadRuntime) return;
-      if (external) {
+      if (!external && !hadRuntime && !closeOpenedTabs) return;
+      if (external || closeOpenedTabs) {
         await sessionTabs.settleStoppedDriveTabs(id, {
           keepTabs: keepDriveTabs,
           keepTabIds,
+          respectHandoff: !closeOpenedTabs,
+          discardAllPending: !external,
           source: "stop_session",
-          runIds: driveRunIds,
-          blocked: () => externalDriveLeaseActive(id),
+          runIds: external ? driveRunIds : (runId ? [runId] : []),
+          ...(external ? { blocked: () => externalDriveLeaseActive(id) } : {}),
           ...captured.stoppedTabs,
         });
         return;
@@ -2207,14 +2220,15 @@ async function stopSingleSessionRuntime(sessionId: string, meta: Fields = {}, si
   };
 
   if (!hadRuntime) {
-    void closeStoppedTabs();
+    if (closeOpenedTabs) await closeStoppedTabs();
+    else void closeStoppedTabs();
     return {
       ...publicSessionObservation(id, session?.title?.trim() || t("session.new"), before.status),
       stopped: false,
     } satisfies SessionStopReceipt;
   }
 
-  if (externalDrive) await closeStoppedTabs();
+  if (externalDrive || closeOpenedTabs) await closeStoppedTabs();
   else void closeStoppedTabs();
   const stateEvent = {
     type: "state",
@@ -2276,6 +2290,14 @@ function isSessionRuntimeActiveForStop(sessionId: string) {
   if (!id) return false;
   const state = getSessionRuntimeState(id);
   return state.running || isActiveSessionRuntimeStatus(state.status);
+}
+
+function hasCreatedSessionTabs(sessionId: string) {
+  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  if (!id) return false;
+  const runtime = sessionSupervisor.getRuntime(id) || {};
+  return normalizeSessionTabIds(runtime.createdTabIds).length > 0
+    || normalizeSessionTabIds(runtime.popupTabIds).length > 0;
 }
 
 function composerWindowKey(value: unknown) {
